@@ -551,6 +551,22 @@ class QueueJobRunner:
                         self.channel_manager.notify(db.db_name, *job_datas)
                     else:
                         self.channel_manager.remove_job(uuid)
+            # Polling fallback: re-read all pending jobs from the DB on every
+            # cycle. This ensures pending jobs are picked up even when
+            # PostgreSQL NOTIFY is not delivered — for example when using a
+            # transaction-mode connection pooler (e.g. Supabase Supavisor)
+            # that releases the LISTEN connection back to the pool between
+            # statements, causing notifications to be silently dropped.
+            # ChannelManager.notify() is idempotent: re-notifying an already-
+            # known job just refreshes its state without duplicate dispatch.
+            try:
+                with db.select_jobs("state in %s", (NOT_DONE,)) as cr:
+                    for job_data in cr:
+                        self.channel_manager.notify(db.db_name, *job_data)
+            except Exception:
+                _logger.warning(
+                    "polling fallback failed for db %s", db.db_name, exc_info=True
+                )
 
     def wait_notification(self):
         for db in self.db_by_name.values():
