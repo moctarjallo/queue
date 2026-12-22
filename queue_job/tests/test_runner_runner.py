@@ -4,8 +4,8 @@
 # pylint: disable=odoo-addons-relative-import
 # we are testing, we want to test as we were an external consumer of the API
 import os
-from contextlib import contextmanager
 import threading
+from contextlib import contextmanager
 from unittest import mock
 from unittest.mock import patch
 
@@ -141,9 +141,7 @@ class TestRunnerUnreachableDatabases(BaseCase):
         self.runner.get_db_names = lambda: ["c", "a", "b"]
 
     def _job_uuids(self):
-        return {
-            job.uuid for job in self.runner.channel_manager.get_jobs_to_run(1)
-        }
+        return {job.uuid for job in self.runner.channel_manager.get_jobs_to_run(1)}
 
     def test_an_unreachable_database_does_not_stop_the_others(self):
         FakeDatabase.closed = {"b"}
@@ -155,9 +153,11 @@ class TestRunnerUnreachableDatabases(BaseCase):
 
     def test_no_reachable_database_is_an_outage(self):
         FakeDatabase.closed = {"a", "b", "c"}
-        with self.assertRaises(psycopg2.OperationalError):
-            with self.assertLogs(runner._logger, "WARNING"):
-                self.runner.initialize_databases()
+        with (
+            self.assertRaises(psycopg2.OperationalError),
+            self.assertLogs(runner._logger, "WARNING"),
+        ):
+            self.runner.initialize_databases()
 
     def test_a_database_lost_while_reading_its_jobs_is_skipped(self):
         FakeDatabase.failing_select = {"b"}
@@ -196,6 +196,8 @@ class TestRunnerUnreachableDatabases(BaseCase):
         def lost(db_name):
             raise runner.MasterElectionLost(db_name)
 
-        with mock.patch.object(runner, "Database", lost):
-            with self.assertRaises(runner.MasterElectionLost):
-                self.runner.initialize_databases()
+        with (
+            mock.patch.object(runner, "Database", lost),
+            self.assertRaises(runner.MasterElectionLost),
+        ):
+            self.runner.initialize_databases()
