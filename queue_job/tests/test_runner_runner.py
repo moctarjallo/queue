@@ -1,9 +1,9 @@
 # Copyright 2015-2016 Camptocamp SA
 # License LGPL-3.0 or later (http://www.gnu.org/licenses/lgpl.html)
-from contextlib import contextmanager
 import doctest
 import os
 import threading
+from contextlib import contextmanager
 from unittest import mock
 from unittest.mock import patch
 
@@ -523,6 +523,7 @@ class TestRunner(BaseCase):
         channel_manager_c.notify("db_c", "root", "db_b-0", 0, 0, 10, 0, "pending")
         self.assertEqual(jobrunner.next_wakeup_time(), 200)
 
+
 class FakeDatabase:
     """Opens unless its name is in `closed`, and records what is open."""
 
@@ -567,7 +568,11 @@ class TestRunnerUnreachableDatabases(BaseCase):
         self.runner.get_db_names = lambda: ["c", "a", "b"]
 
     def _job_uuids(self):
-        return {job.uuid for manager in self.runner._channel_managers for job in manager.get_jobs_to_run(1)}
+        return {
+            job.uuid
+            for manager in self.runner._channel_managers
+            for job in manager.get_jobs_to_run(1)
+        }
 
     def test_an_unreachable_database_does_not_stop_the_others(self):
         FakeDatabase.closed = {"b"}
