@@ -39,6 +39,8 @@ from .channels import ENQUEUED, NOT_DONE, ChannelManager
 
 SELECT_TIMEOUT = 60
 ERROR_RECOVERY_DELAY = 5
+# How often a database that could not be opened is tried again.
+UNREACHABLE_RETRY_DELAY = 60
 PG_ADVISORY_LOCK_ID = 2293787760715711918
 
 _logger = logging.getLogger(__name__)
@@ -335,6 +337,8 @@ class QueueJobRunner:
             channel_config_string = _channels()
         self.channel_manager.simple_configure(channel_config_string)
         self.db_by_name = {}
+        self.unreachable_db_names = set()
+        self._next_unreachable_retry = 0
         self._stop = False
         self._stop_event = threading.Event()
         self._stop_pipe = os.pipe()
@@ -397,17 +401,53 @@ class QueueJobRunner:
         self.db_by_name = {}
 
     def initialize_databases(self):
+        error = None
+        unreachable = set()
+        # sorting is important to avoid deadlocks in acquiring the master lock
         for db_name in sorted(self.get_db_names()):
-            # sorting is important to avoid deadlocks in acquiring the master lock
-            db = Database(db_name)
-            if db.has_queue_job:
-                self.db_by_name[db_name] = db
-                with db.select_jobs("state in %s", (NOT_DONE,)) as cr:
-                    for job_data in cr:
-                        self.channel_manager.notify(db_name, *job_data)
-                _logger.info("queue job runner ready for db %s", db_name)
+            try:
+                self._open_database(db_name)
+            except psycopg2.OperationalError as e:
+                error = e
+                unreachable.add(db_name)
+                if db_name not in self.unreachable_db_names:
+                    _logger.warning("skipping unreachable database %s: %s", db_name, e)
+        self.unreachable_db_names = unreachable
+        self._next_unreachable_retry = time.monotonic() + UNREACHABLE_RETRY_DELAY
+        if error and not self.db_by_name:
+            # Nothing to run: an outage, retried at the usual pace.
+            raise error
+
+    def _open_database(self, db_name):
+        db = Database(db_name)
+        if not db.has_queue_job:
+            db.close()
+            return
+        try:
+            with db.select_jobs("state in %s", (NOT_DONE,)) as cr:
+                for job_data in cr:
+                    self.channel_manager.notify(db_name, *job_data)
+        except BaseException:
+            self.channel_manager.remove_db(db_name)
+            db.close()
+            raise
+        self.db_by_name[db_name] = db
+        _logger.info("queue job runner ready for db %s", db_name)
+
+    def retry_unreachable_databases(self):
+        if (
+            not self.unreachable_db_names
+            or time.monotonic() < self._next_unreachable_retry
+        ):
+            return
+        for db_name in sorted(self.unreachable_db_names):
+            try:
+                self._open_database(db_name)
+            except psycopg2.OperationalError as e:
+                _logger.debug("database %s is still unreachable: %s", db_name, e)
             else:
-                db.close()
+                self.unreachable_db_names.discard(db_name)
+        self._next_unreachable_retry = time.monotonic() + UNREACHABLE_RETRY_DELAY
 
     def requeue_dead_jobs(self):
         for db in self.db_by_name.values():
@@ -515,6 +555,7 @@ class QueueJobRunner:
                 _logger.info("database connections ready")
                 # inner loop does the normal processing
                 while not self._stop:
+                    self.retry_unreachable_databases()
                     self.requeue_dead_jobs()
                     self.process_notifications()
                     self.run_jobs()
