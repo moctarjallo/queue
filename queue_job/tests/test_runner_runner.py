@@ -3,8 +3,11 @@
 import doctest
 import os
 import threading
+from contextlib import contextmanager
 from unittest import mock
 from unittest.mock import patch
+
+import psycopg2
 
 from odoo.tests import BaseCase, tagged
 from odoo.tools import mute_logger
@@ -519,3 +522,109 @@ class TestRunner(BaseCase):
         channel_manager_b.notify("db_b", "root", "db_b-0", 0, 0, 10, 200, "pending")
         channel_manager_c.notify("db_c", "root", "db_b-0", 0, 0, 10, 0, "pending")
         self.assertEqual(jobrunner.next_wakeup_time(), 200)
+
+
+class FakeDatabase:
+    """Opens unless its name is in `closed`, and records what is open."""
+
+    closed = set()
+    without_queue_job = set()
+    failing_select = set()
+    attempts = []
+
+    def __init__(self, db_name):
+        self.attempts.append(db_name)
+        if db_name in self.closed:
+            raise psycopg2.OperationalError("not currently accepting connections")
+        self.db_name = db_name
+        self.has_queue_job = db_name not in self.without_queue_job
+        self.is_closed = False
+
+    def close(self):
+        self.is_closed = True
+
+    @contextmanager
+    def select_jobs(self, where, args):
+        if self.db_name in self.failing_select:
+            raise psycopg2.OperationalError("terminating connection")
+        yield [("root", f"{self.db_name}-job", 1, 0, 10, None, "pending")]
+
+
+@tagged("-at_install", "post_install")
+class TestRunnerUnreachableDatabases(BaseCase):
+    def setUp(self):
+        super().setUp()
+        for name in ("closed", "without_queue_job", "failing_select"):
+            setattr(FakeDatabase, name, set())
+        FakeDatabase.attempts = []
+        self.clock = 1000
+        for patcher in (
+            mock.patch.object(runner, "Database", FakeDatabase),
+            mock.patch.object(runner.time, "monotonic", lambda: self.clock),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.runner = runner.QueueJobRunner(channel_config_string="root:4")
+        self.runner.get_db_names = lambda: ["c", "a", "b"]
+
+    def _job_uuids(self):
+        return {
+            job.uuid
+            for manager in self.runner._channel_managers
+            for job in manager.get_jobs_to_run(1)
+        }
+
+    def test_an_unreachable_database_does_not_stop_the_others(self):
+        FakeDatabase.closed = {"b"}
+        with self.assertLogs(runner._logger, "WARNING") as logs:
+            self.runner.initialize_databases()
+        self.assertEqual(set(self.runner.db_by_name), {"a", "c"})
+        self.assertEqual(self._job_uuids(), {"a-job", "c-job"})
+        self.assertEqual(len(logs.output), 1)
+
+    def test_no_reachable_database_is_an_outage(self):
+        FakeDatabase.closed = {"a", "b", "c"}
+        with self.assertRaises(psycopg2.OperationalError):
+            with self.assertLogs(runner._logger, "WARNING"):
+                self.runner.initialize_databases()
+
+    def test_a_database_lost_while_reading_its_jobs_is_skipped(self):
+        FakeDatabase.failing_select = {"b"}
+        with self.assertLogs(runner._logger, "WARNING"):
+            self.runner.initialize_databases()
+        self.assertEqual(set(self.runner.db_by_name), {"a", "c"})
+        self.assertEqual(self._job_uuids(), {"a-job", "c-job"})
+
+    def test_a_database_is_served_once_it_is_back(self):
+        FakeDatabase.closed = {"b"}
+        with self.assertLogs(runner._logger, "WARNING"):
+            self.runner.initialize_databases()
+        FakeDatabase.closed = set()
+
+        FakeDatabase.attempts = []
+        self.runner.retry_unreachable_databases()
+        self.assertEqual(FakeDatabase.attempts, [], "not before its delay")
+
+        self.clock += runner.UNREACHABLE_RETRY_DELAY
+        self.runner.retry_unreachable_databases()
+        self.assertEqual(FakeDatabase.attempts, ["b"], "the others are left alone")
+        self.assertEqual(set(self.runner.db_by_name), {"a", "b", "c"})
+        self.assertIn("b-job", self._job_uuids())
+        self.assertFalse(self.runner.unreachable_db_names)
+
+    def test_a_database_still_closed_is_tried_again_quietly(self):
+        FakeDatabase.closed = {"b"}
+        with self.assertLogs(runner._logger, "WARNING"):
+            self.runner.initialize_databases()
+        self.clock += runner.UNREACHABLE_RETRY_DELAY
+        with self.assertNoLogs(runner._logger, "WARNING"):
+            self.runner.retry_unreachable_databases()
+        self.assertEqual(self.runner.unreachable_db_names, {"b"})
+
+    def test_a_lost_master_election_still_stops_everything(self):
+        def lost(db_name):
+            raise runner.MasterElectionLost(db_name)
+
+        with mock.patch.object(runner, "Database", lost):
+            with self.assertRaises(runner.MasterElectionLost):
+                self.runner.initialize_databases()
